@@ -31,8 +31,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
+
+# Must be set BEFORE any `import sam3d_objects...`: sam3d_objects/__init__.py
+# unconditionally does `import sam3d_objects.init` unless this is set, and
+# that submodule isn't included in the public release -- notebook/inference.py
+# sets this same pair of env vars before importing sam3d_objects for the same
+# reason, but this script imports sam3d_objects submodules directly (not via
+# notebook/inference.py), so it has to set them itself too.
+os.environ.setdefault("LIDRA_SKIP_INIT", "true")
+os.environ.setdefault("CUDA_HOME", os.environ.get("CONDA_PREFIX", ""))
 
 UNOPOSE_ROOT = Path("/media/nvidia/F/cherry/UNOPose")
 if str(UNOPOSE_ROOT) not in sys.path:
@@ -118,8 +128,12 @@ def main():
                     else frames["color"][j].astype("uint8")
                 imageio.imwrite(str(out_dir / f"view{j:03d}_rgb.png"), rgb)
 
-                # depth, if the renderer produced it under this key; not all backends do
-                if "depth" in frames and frames["depth"] is not None:
+                # depth, if the renderer produced it for this frame -- `frames["depth"]`
+                # is a per-frame list and gsplat's renderer can leave individual
+                # entries as None even when the outer list itself exists (confirmed
+                # by running this: `render_frames`'s `depth` list held `None` for
+                # every frame with backend="gsplat"), so check the per-frame value.
+                if "depth" in frames and frames["depth"] is not None and frames["depth"][j] is not None:
                     depth = frames["depth"][j]
                     import numpy as np
                     depth_mm = np.clip(np.round(depth * 1000.0), 0, 65535).astype("uint16")

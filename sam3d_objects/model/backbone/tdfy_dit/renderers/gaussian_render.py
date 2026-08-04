@@ -195,10 +195,76 @@ def render(
             2, 0, 1
         )  # Convert to (C, H, W)
 
+        # Snap near-background (low-alpha "halo"/floater) pixels to the EXACT
+        # background color, using the same 0.5 alpha threshold as the depth
+        # mask below. Confirmed empirically this matters, not just cosmetic:
+        # without it, these pixels are visually near-white but still >12
+        # color-distance from the true background (252,252,252 for this
+        # asset), which is enough to fool bop_writer.foreground_mask_from_color
+        # (color_threshold=12) into classifying ~79% of the image as
+        # "foreground" instead of the true ~16%-17% object silhouette --
+        # confirmed by comparing foreground_mask_from_color's pixel count
+        # against this same alpha-filtered depth mask on a real render (see
+        # the conversation this was written in). That mask is what gets
+        # written as mask_visib whenever no Depth-Anything confidence map is
+        # available (e.g. this SAM3D pipeline never has one), so a wrong mask
+        # here directly corrupts UNOPose's rgb_choose/tem1_choose pixel
+        # correspondence downstream, not just cosmetics.
+        alpha_map_rgb = render_alphas.squeeze(0).squeeze(-1)  # (H, W)
+        low_alpha = alpha_map_rgb <= 0.5
+        rendered_image = torch.where(
+            low_alpha.unsqueeze(0), bg_color.view(3, 1, 1), rendered_image
+        )
+
+        # Separate depth-only rasterization pass (render_mode="ED"), kept
+        # fully independent from the RGB call above rather than switching
+        # that call to "RGB+ED": gsplat's own `backgrounds` padding logic for
+        # "RGB+D"/"RGB+ED"/"D"/"ED" modes (in gsplat.rendering.rasterization)
+        # unconditionally builds a `batch_dims + (C, 1)`-shaped zero tensor
+        # for the extra channel, which turned out to be inconsistent with
+        # what `rasterize_to_pixels` asserts for `backgrounds.shape` under
+        # `packed=True` (gsplat's default) once `means`/etc. are passed
+        # unbatched (as they are here) while `viewmats`/`Ks` are batched
+        # (confirmed empirically -- this combination raised a shape assert
+        # inside gsplat no matter how `backgrounds` was reshaped on our end).
+        # Passing `backgrounds=None` for this depth-only call sidesteps that
+        # entirely (depth has no notion of a background color to composite
+        # anyway -- background pixels' depth is simply unused downstream).
+        rendered_depth, _, _ = rasterization(
+            means=means3D,
+            quats=rotations,
+            scales=scales,
+            opacities=opacity.squeeze(-1),
+            colors=gsplat_colors,
+            sh_degree=gsplat_sh_degree,
+            viewmats=viewpoint_camera.world_view_transform.T.contiguous().unsqueeze(0),
+            Ks=Ks,
+            width=int(viewpoint_camera.image_width),
+            height=int(viewpoint_camera.image_height),
+            backgrounds=None,
+            render_mode="ED",
+        )
+        rendered_depth = rendered_depth.squeeze(0).squeeze(-1)  # (H, W)
+
+        # "ED" (expected depth) normalizes by whatever total alpha a pixel
+        # accumulated, NO MATTER HOW SMALL -- confirmed empirically: nearly
+        # every background pixel (not just the object silhouette) came back
+        # with a "confident"-looking nonzero depth, because low-opacity
+        # stray/halo gaussians (a known Gaussian-Splatting artifact, common
+        # near object boundaries and in generative reconstructions) still
+        # contribute a nonzero-but-tiny alpha there. Those same pixels are
+        # visually near-invisible in the RGB render (composited almost
+        # entirely to the white `bg_color`), but their "depth" value is not
+        # actually meaningful. Zero out depth wherever accumulated alpha is
+        # below a low-confidence threshold, reusing `alpha_map_rgb` computed
+        # above (alpha depends only on gaussian geometry/opacity, not on
+        # color/background, so it's identical between the two calls).
+        rendered_depth = torch.where(~low_alpha, rendered_depth, torch.zeros_like(rendered_depth))
+
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     # They will be excluded from value updates used in the splitting criteria.
 
-    # For gsplat backend, we can also return alpha channel if available
+    # For gsplat backend, we can also return alpha channel and depth if available
     result = edict({"render": rendered_image})
     if backend == "gsplat" and 'render_alphas' in locals():
         # Add alpha channel to create RGBA output
@@ -207,6 +273,8 @@ def render(
         # Also provide RGBA combined format for convenience
         rgba_image = torch.cat([rendered_image, render_alpha], dim=0)  # (4, H, W)
         result["rgba"] = rgba_image
+    if backend == "gsplat" and 'rendered_depth' in locals():
+        result["depth"] = rendered_depth
 
     return result
 
@@ -340,5 +408,18 @@ class GaussianRenderer:
             else:
                 ret["alpha"] = render_ret["alpha"]
                 ret["rgba"] = render_ret["rgba"]
+
+        # Pass through depth if available (gsplat backend, render_mode="RGB+ED")
+        if "depth" in render_ret:
+            depth = render_ret["depth"]
+            if ssaa > 1:
+                depth = F.interpolate(
+                    depth[None, None],
+                    size=(resolution, resolution),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                ).squeeze()
+            ret["depth"] = depth
 
         return ret
