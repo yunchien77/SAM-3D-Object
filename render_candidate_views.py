@@ -22,9 +22,54 @@ Usage:
     conda activate sam3d-objects
     cd /media/nvidia/F/cherry/sam-3d-objects
     python render_candidate_views.py \
-        --assets-dir /media/nvidia/F/cherry/sam3d_assets \
-        --out-dir /media/nvidia/F/cherry/sam3d_renders \
-        --n-views 40 --max-polar-deg 60
+        --assets-dir /media/nvidia/F/cherry/sam3d_assets_depth \
+        --out-dir /media/nvidia/F/cherry/sam3d_renders_depth_v2 \
+        --n-views 128 --max-polar-deg 180
+
+--assets-dir should point at the DEPTH-CONDITIONED assets (sam3d_assets_depth),
+not the MoGe-only ones (sam3d_assets) -- confirmed 2026-08-06 that MoGe-only
+reconstruction has a systematic ~1.9-2.5x scale/distance overestimation bug
+(comparing meta.json's own translation estimate against the real BOP
+ground-truth reference distance), while depth-conditioned reconstruction is
+accurate to ~1-3%. See the two fixes below, both landed 2026-08-06 after
+tracing why a first end-to-end UNOPose eval with oracle-selected synthesized
+references came back at ~0% accuracy across every metric:
+
+  1. RADIUS: previously a single fixed --radius (default 2.0, in the asset's
+     own "canonical units" -- every SAM3D asset is normalized to the same
+     unit cube regardless of the real object's size) was used for every
+     asset. But each asset's own Stage 1 registration (meta.json's
+     translation/scale) implies a very different "natural" radius depending
+     on the object's real size, and empirically the real capture distance for
+     a given object also varies a lot across different frames of the same BOP
+     scene (~15% coefficient of variation) -- so using the REFERENCE PHOTO'S
+     OWN real (ground-truth, BOP-annotated) distance divided by the asset's
+     scale factor, per-asset, is a much better approximation than a single
+     constant across all objects. See `_radius_from_ground_truth` below.
+  2. DEPTH UNITS: the renderer's raw depth output is in the Gaussian's own
+     canonical units, NOT meters -- the old code did `depth * 1000.0` to get
+     "mm", silently treating canonical units as meters. This made every
+     backprojected point cloud wrong by a factor of ~1/scale (2-10x depending
+     on the object), independent of whatever pose label Stage 3's
+     compose_final_pose computes -- i.e. even a perfectly-composed pose label
+     was attached to a geometrically-inconsistent point cloud. Fixed by
+     multiplying by the asset's own `scale` before the meters->mm conversion.
+
+Default n_views/max_polar_deg (128, full sphere) were picked for SAM3D
+specifically, NOT inherited from the Zero123 pipeline's tuning (n_views=40,
+max_polar_deg=60): that cap existed because Zero123's per-view DIFFUSION
+GENERATION quality degrades at large view deltas on real photos. SAM3D's
+Stage 2 here is just re-rendering an already-built Gaussian asset from a new
+camera angle (cheap, no generation), so there's no equivalent angle-dependent
+quality collapse to guard against -- capping the polar range would only throw
+away views for no benefit. 128 views over the full sphere gives ~15.6 degree
+average angular spacing (rule of thumb: ~177/sqrt(N) degrees for a
+near-uniform sphere sampling), matching the density RefPose (CVPR'25)
+empirically validated for template-matching-style view sampling. Whatever
+quality ceiling remains at large angles is a Stage 1 RECONSTRUCTION issue
+(the object's unseen back side is generatively completed from the single
+input photo, not actually observed) that denser Stage 2 sampling cannot fix --
+see the conversation this was written in for the full reasoning.
 """
 from __future__ import annotations
 
@@ -49,6 +94,9 @@ if str(UNOPOSE_ROOT) not in sys.path:
     sys.path.insert(0, str(UNOPOSE_ROOT))
 
 from scripts.synth_ref_pipeline.sphere_sampling import fibonacci_sphere_views  # noqa: E402
+from scripts.synth_ref_pipeline import bop_io  # noqa: E402
+
+DATA_DIR_DEFAULT = UNOPOSE_ROOT / "datasets" / "BOP_DATASETS"
 
 
 def find_assets(assets_dir: Path):
@@ -60,15 +108,41 @@ def find_assets(assets_dir: Path):
         yield (meta["dataset"], meta["ref_scene_id"], meta["ref_im_id"], meta["obj_id"], asset_dir)
 
 
+def _radius_from_ground_truth(data_dir: Path, dataset: str, ref_scene_id: int, ref_im_id: int,
+                               obj_id: int, s_sam: float) -> float:
+    """Camera distance (in the asset's own canonical units) that places the
+    render camera at the REFERENCE PHOTO'S OWN REAL (ground-truth,
+    BOP-annotated) distance -- see the module docstring's fix #1. Falls back
+    to the old fixed 2.0 if the reference record can't be loaded for some
+    reason (shouldn't happen in practice: Stage 1 already loaded this same
+    reference to build the asset)."""
+    ref_record = bop_io.load_reference_record(data_dir, dataset, ref_scene_id, ref_im_id, obj_id)
+    if ref_record is None:
+        return 2.0
+    real_dist_m = float((ref_record.t.reshape(3) ** 2).sum() ** 0.5) / 1000.0
+    return real_dist_m / s_sam
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--assets-dir", required=True, help="output of generate_all_references.py")
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--n-views", type=int, default=40)
-    parser.add_argument("--max-polar-deg", type=float, default=60.0,
-                         help="see synth_ref_pipeline's Zero123 pipeline for why capping this matters; "
-                              "not yet re-validated for SAM 3D Objects renders specifically")
-    parser.add_argument("--radius", type=float, default=2.0, help="camera distance, in the asset's own units")
+    parser.add_argument("--n-views", type=int, default=128,
+                         help="128 ~= RefPose's (CVPR'25) validated template density (~15.6deg avg spacing); "
+                              "SAM3D rendering is cheap (no per-view generation cost like Zero123), so this "
+                              "can be pushed higher than the Zero123 pipeline's n_views=40 default")
+    parser.add_argument("--max-polar-deg", type=float, default=180.0,
+                         help="180 = full sphere (default). Unlike the Zero123 pipeline, no angle cap is "
+                              "needed here: that cap guarded against Zero123's diffusion-generation quality "
+                              "collapsing at large view deltas, but this script only re-renders an already-"
+                              "built Gaussian asset from a new angle, which doesn't have that failure mode")
+    parser.add_argument("--radius", type=float, default=None,
+                         help="camera distance, in the asset's own canonical units. If not given (default), "
+                              "computed PER-ASSET from that asset's own reference photo's real ground-truth "
+                              "distance (see module docstring, fix #1) -- pass an explicit value here to force "
+                              "the old fixed-radius-for-every-asset behavior instead.")
+    parser.add_argument("--data-dir", default=str(DATA_DIR_DEFAULT), help="datasets/BOP_DATASETS, for looking "
+                         "up each reference's ground-truth distance when --radius is not given")
     parser.add_argument("--fov-deg", type=float, default=40.0)
     parser.add_argument("--resolution", type=int, default=512)
     parser.add_argument("--limit", type=int, default=None, help="only process the first N assets (debugging)")
@@ -103,13 +177,19 @@ def main():
         print(f"[{i+1}/{len(assets)}] {ds} ref={ref_scene_id}/{ref_im_id} obj={obj_id}", flush=True)
         try:
             meta = json.load(open(asset_dir / "meta.json"))
+            s_sam = float(meta["scale"][0][0] if isinstance(meta["scale"][0], list) else meta["scale"][0])
+            if args.radius is not None:
+                radius = args.radius
+            else:
+                radius = _radius_from_ground_truth(Path(args.data_dir), ds, ref_scene_id, ref_im_id, obj_id, s_sam)
+
             gaussian = Gaussian(aabb=meta["aabb"], sh_degree=meta["sh_degree"])
             gaussian.load_ply(str(asset_dir / "gaussian.ply"))
 
             yaws = [math.radians(v.delta_azimuth_deg) for v in views]
             pitchs = [math.radians(v.elevation_deg) for v in views]
             extrinsics, intrinsics = yaw_pitch_r_fov_to_extrinsics_intrinsics(
-                yaws, pitchs, args.radius, args.fov_deg
+                yaws, pitchs, radius, args.fov_deg
             )
 
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -136,7 +216,11 @@ def main():
                 if "depth" in frames and frames["depth"] is not None and frames["depth"][j] is not None:
                     depth = frames["depth"][j]
                     import numpy as np
-                    depth_mm = np.clip(np.round(depth * 1000.0), 0, 65535).astype("uint16")
+                    # fix #2 (see module docstring): raw depth is in canonical
+                    # units, must be scaled by s_sam (canonical->meters) before
+                    # the meters->mm conversion, or every backprojected point
+                    # cloud ends up wrong by ~1/s_sam.
+                    depth_mm = np.clip(np.round(depth * s_sam * 1000.0), 0, 65535).astype("uint16")
                     imageio.imwrite(str(out_dir / f"view{j:03d}_depth.png"), depth_mm)
 
                 intr = intrinsics[j]
@@ -147,7 +231,7 @@ def main():
                     view_index=j, delta_polar_deg=view.delta_polar_deg,
                     delta_azimuth_deg=view.delta_azimuth_deg,
                     intrinsics_normalized=intr,  # NOTE: verify normalized-vs-pixel convention before Stage 3 uses this
-                    extrinsics=extr, resolution=args.resolution, fov_deg=args.fov_deg, radius=args.radius,
+                    extrinsics=extr, resolution=args.resolution, fov_deg=args.fov_deg, radius=radius,
                 ))
 
             with open(done_marker, "w") as f:
